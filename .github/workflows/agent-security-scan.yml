@@ -1,0 +1,125 @@
+name: Agent Security Scan
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - AGENTS.md
+      - '.agents/**'
+      - '.codex/**'
+      - '.mcp.json'
+      - '.vscode/mcp.json'
+      - 'mcp-server/package.json'
+      - 'mcp-server/demo/**'
+      - 'mcp-server/README.md'
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: agent-static
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check tracked configuration as data
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FORK: ${{ github.event.pull_request.head.repo.id != github.event.repository.id }}
+        run: |
+          # A fork cannot replace the scanner with its own Python program.
+          revision=HEAD
+          if [[ "$FORK" == true ]]; then revision="$BASE_SHA"; fi
+          git show "$revision:tools/agent-security/check.py" > "$RUNNER_TEMP/check.py"
+          python -I "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/static.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agent-static-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/static.json
+          retention-days: 60
+          if-no-files-found: error
+
+  cisco:
+    name: agent-cisco
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Initialize failure report
+        run: |
+          echo '{"status":"error","reason":"setup-or-input"}' > "$RUNNER_TEMP/cisco.json"
+      - name: Install pinned scanner without repository build context
+        run: |
+          docker build -t local-skill-scanner - <<'EOF'
+          FROM python:3.12-slim
+          RUN pip install --no-cache-dir --only-binary=:all: cisco-ai-skill-scanner==2.3.4
+          EOF
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          sparse-checkout: |
+            .agents/skills
+            tools/agent-security
+      - name: Scan tracked skill instructions offline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FORK: ${{ github.event.pull_request.head.repo.id != github.event.repository.id }}
+        run: |
+          revision=HEAD
+          if [[ "$FORK" == true ]]; then revision="$BASE_SHA"; fi
+          git show "$revision:tools/agent-security/cisco.py" > "$RUNNER_TEMP/cisco.py"
+          python -I - "$RUNNER_TEMP/skills" <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          root.mkdir()
+          tree = subprocess.check_output(["git", "ls-tree", "-rz", "HEAD", "--", ".agents/skills"])
+          for entry in tree.split(b"\0"):
+              if not entry:
+                  continue
+              match = re.fullmatch(rb"100644 blob ([0-9a-f]+)\t\.agents/skills/([a-zA-Z0-9_-]+)/SKILL\.md", entry)
+              if not match or int(subprocess.check_output(["git", "cat-file", "-s", match[1]])) > 256000:
+                  raise SystemExit("Unsafe skill input")
+              folder = root / match[2].decode("ascii")
+              folder.mkdir()
+              (folder / "SKILL.md").write_bytes(subprocess.check_output(["git", "cat-file", "blob", match[1]]))
+          PY
+          chmod 644 "$RUNNER_TEMP/cisco.py"
+          chmod -R a+rX "$RUNNER_TEMP/skills"
+          code=0
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user 65534:65534 --tmpfs /tmp:rw,noexec,nosuid,size=256m -e HOME=/tmp -w /tmp \
+            -v "$RUNNER_TEMP/cisco.py:/scanner.py:ro" -v "$RUNNER_TEMP/skills:/skills:ro" \
+            local-skill-scanner python -I /scanner.py /skills > "$RUNNER_TEMP/result.json" || code=$?
+          if [[ ! -s "$RUNNER_TEMP/result.json" ]]; then
+            echo '{"status":"error","reason":"no-report"}' > "$RUNNER_TEMP/cisco.json"
+            exit 1
+          fi
+          mv "$RUNNER_TEMP/result.json" "$RUNNER_TEMP/cisco.json"
+          exit "$code"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agent-cisco-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cisco.json
+          retention-days: 60
+          if-no-files-found: error
+
+  comment:
+    needs: [static, cisco]
+    if: always() && !cancelled() && github.event.pull_request.head.repo.id == github.event.repository.id && github.actor != 'dependabot[bot]'
+    permissions:
+      actions: read
+      pull-requests: write
+    uses: ./.github/workflows/agent-security-comment.yml
